@@ -9,7 +9,7 @@ It's one program: a Go server with the web client, an SQLite database and the vo
 - Servers, categories, text and voice channels, roles, per-channel permissions, invites, kicks and bans
 - Messages with formatting, replies, edits, reactions, pins, mentions, typing indicators, unread markers and full-text search
 - Direct messages with calls
-- Voice, camera and screen sharing with sound, per-person volume, push to talk, ping and live stream statistics
+- Voice, camera and screen sharing with sound, per-person volume, automatic quality for viewers on slow connections, push to talk, ping and live stream statistics
 - Animated avatars, profile banners, and custom emoji that work in every server and conversation
 - Dark, midnight and light themes with any accent colour
 
@@ -134,6 +134,8 @@ The bundled `docker-compose.yml` passes on `ACCORD_DOMAIN`, `ACCORD_TLS` and `AC
 
 Streams go to your server once and from there to each viewer, so three people watching a 20 Mbps stream use 60 Mbps of the server's upload. If that's too much, lower the stream limits under **Settings → Instance**. Nobody receives a stream until they choose to watch it.
 
+**Automatic quality.** Browsers send large streams in up to three sizes: full, half and a quarter of the resolution. The server measures each viewer's connection and sends them the largest size it can carry, so one slow viewer doesn't affect anyone else. Viewers can also pick a size from the menu on the stream. The extra sizes add roughly a quarter to a third to the streamer's upload. If the streamer's computer can't encode them all, only the full size is sent.
+
 ## Looking after it
 
 **Backups.** Everything is in the data folder: the database, uploads and certificates. Stop Accord, copy the folder, start it again.
@@ -157,7 +159,7 @@ git pull && docker compose up -d --build
 ## Limitations
 
 - **No end-to-end encryption.** Traffic is encrypted on the way to the server, but whoever runs the server can read messages and files. Voice and video pass through it too.
-- Every viewer gets the same stream. Someone on a slow connection won't be sent a smaller version.
+- Streams and cameras below 540p are sent in one size only, so there's nothing smaller for a slow connection to fall back to.
 - Push to talk and other shortcuts only work while the Accord tab has focus.
 - Notifications only arrive while Accord is open in a browser.
 - There are no bots, threads or message imports from Discord.

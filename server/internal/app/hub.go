@@ -307,6 +307,7 @@ func (a *App) handleOp(ctx context.Context, c *client, op string, raw json.RawMe
 		Mute      bool              `json:"mute"`
 		Deaf      bool              `json:"deaf"`
 		On        bool              `json:"on"`
+		Quality   string            `json:"quality"`
 	}
 	if len(raw) > 0 && json.Unmarshal(raw, &d) != nil {
 		return
@@ -358,6 +359,8 @@ func (a *App) handleOp(ctx context.Context, c *client, op string, raw json.RawMe
 		a.setLive(ctx, cl, d.Group, false)
 	case "voice_watch":
 		cl.peer.Watch(d.UserID, d.On)
+	case "voice_quality":
+		cl.peer.SetQuality(d.UserID, d.Group, d.Quality)
 	case "voice_receive":
 		if err := cl.peer.Answer(d.SDP); err != nil {
 			slog.Warn("voice answer", "err", err)

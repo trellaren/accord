@@ -155,6 +155,7 @@ function TileView({ tile, channel, inCall, big, onFocus }: { tile: Tile; channel
               onChange={(e) => voice.setVolume(volumeKey, +e.target.value)}
             />
           )}
+          {!mine && <QualityMenu id={key} name={name} />}
           {document.pictureInPictureEnabled && (
             <IconButton label="Pop out" onClick={pip}>
               <PictureInPicture2 size={18} />
@@ -171,6 +172,28 @@ function TileView({ tile, channel, inCall, big, onFocus }: { tile: Tile; channel
         </div>
       )}
     </div>
+  );
+}
+
+const QUALITY_LABEL = { auto: "Auto", high: "High", medium: "Medium", low: "Low" };
+
+function QualityMenu({ id, name }: { id: string; name: string }) {
+  const sizes = voice.useVoice((s) => s.sizes[id]);
+  const chosen = voice.useVoice((s) => s.quality[id] ?? "auto");
+  const available = voice.QUALITIES.filter((_, level) => (sizes?.levels ?? 0) & (1 << level));
+  if (available.length < 2 && chosen === "auto") return null;
+  const now = voice.QUALITIES[sizes?.current ?? -1];
+  return (
+    <select aria-label={`Quality of ${name}`} title="Quality" value={chosen} onDoubleClick={(e) => e.stopPropagation()} onChange={(e) => voice.setQuality(id, e.target.value as voice.Quality)}>
+      <option value="auto">{chosen === "auto" && now ? `Auto (${QUALITY_LABEL[now].toLowerCase()})` : "Auto"}</option>
+      {voice.QUALITIES.slice().reverse()
+        .filter((q) => available.includes(q) || q === chosen)
+        .map((q) => (
+          <option key={q} value={q}>
+            {QUALITY_LABEL[q]}
+          </option>
+        ))}
+    </select>
   );
 }
 

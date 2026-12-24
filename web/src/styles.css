@@ -1449,6 +1449,13 @@ progress {
   background: #000b;
   opacity: 0;
 }
+.tile-tools select {
+  width: auto;
+  min-height: 28px;
+  padding: 2px 4px;
+  font-size: 13px;
+  background: #2b2d31;
+}
 .tile-tools input {
   width: 90px;
   margin: 0 6px;

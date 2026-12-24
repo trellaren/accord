@@ -33,6 +33,24 @@ export function clampOptions(o: StreamOptions, s: Settings): StreamOptions {
   };
 }
 
+/**
+ * The sizes to send a video in, smallest first. The server relays each viewer the
+ * largest one their connection can take. Steps of two suit every encoder.
+ */
+export function videoEncodings(height: number, fps: number, kbps: number, limit: number): RTCRtpEncodingParameters[] {
+  const full = { maxBitrate: kbps * 1000, maxFramerate: fps };
+  if (height < 540) return [full];
+  const smaller = (rid: string, scale: number, rate: number) => ({
+    rid,
+    scaleResolutionDownBy: scale,
+    maxFramerate: Math.min(fps, rate),
+    maxBitrate: Math.min(autoKbps(height / scale, Math.min(fps, rate), limit), kbps / (scale * 1.25)) * 1000,
+    scalabilityMode: "L1T1",
+  });
+  const sizes = [smaller("h", 2, fps), { rid: "f", scaleResolutionDownBy: 1, ...full, scalabilityMode: "L1T1" }];
+  return height < 1000 ? sizes : [smaller("q", 4, 30), ...sizes];
+}
+
 /** Codec preference, best first. High frame rates favour H.264 because nearly every GPU can encode it. */
 export function codecOrder(codec: string, fps: number): string[] {
   const rest = fps > 30 ? ["H264", "VP9", "VP8"] : ["VP9", "H264", "VP8"];

@@ -1,10 +1,15 @@
 package sfu
 
 import (
+	"errors"
+	"fmt"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/pion/rtp"
+	"github.com/pion/sdp/v3"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 )
@@ -39,7 +44,7 @@ type viewer struct {
 }
 
 // view joins the room and answers every offer like a browser would.
-func view(t *testing.T, s *SFU, room, id string) *viewer {
+func view(t *testing.T, s *SFU, room, id string, packets ...func(*rtp.Packet)) *viewer {
 	t.Helper()
 	v := &viewer{tracks: make(chan string, 16), offers: make(chan string, 16)}
 	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
@@ -51,8 +56,19 @@ func view(t *testing.T, s *SFU, room, id string) *viewer {
 		if _, _, err := tr.ReadRTP(); err == nil {
 			v.tracks <- tr.StreamID()
 		}
+		for len(packets) > 0 {
+			pkt, _, err := tr.ReadRTP()
+			if err != nil {
+				return
+			}
+			packets[0](pkt)
+		}
 	})
-	v.peer = s.Join(room, id, true, true, func(op string, d map[string]any) { v.offers <- d["sdp"].(string) })
+	v.peer = s.Join(room, id, true, true, func(op string, d map[string]any) {
+		if op == "voice_offer" {
+			v.offers <- d["sdp"].(string)
+		}
+	})
 	go func() {
 		for sdp := range v.offers {
 			answer, err := answerOffer(pc, sdp)
@@ -192,5 +208,104 @@ func TestLastLeaverRemovesRoom(t *testing.T) {
 	b.Close()
 	if len(s.rooms) != 0 {
 		t.Fatal("room was not cleaned up")
+	}
+}
+
+// publishSizes sends a video in three sizes, the way browsers do. The second
+// byte of every payload tells which one it is.
+func publishSizes(t *testing.T, p *Peer, kind string) {
+	t.Helper()
+	me := &webrtc.MediaEngine{}
+	if err := errors.Join(me.RegisterDefaultCodecs(), webrtc.ConfigureSimulcastExtensionHeaders(me)); err != nil {
+		t.Fatal(err)
+	}
+	pc, err := webrtc.NewAPI(webrtc.WithMediaEngine(me)).NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pc.Close() })
+	var tracks []*webrtc.TrackLocalStaticRTP
+	var sender *webrtc.RTPSender
+	for _, rid := range []string{"q", "h", "f"} {
+		track, err := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8}, kind, kind, webrtc.WithRTPStreamID(rid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sender == nil {
+			sender, err = pc.AddTrack(track)
+		} else {
+			err = sender.AddEncoding(track)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		tracks = append(tracks, track)
+	}
+	answer, err := p.Publish(kind, offer(t, pc), map[string]string{"0": kind})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: answer}); err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]uint8{}
+	for _, e := range sender.GetParameters().HeaderExtensions {
+		ids[e.URI] = uint8(e.ID)
+	}
+	go func() {
+		for seq := uint16(0); pc.ConnectionState() != webrtc.PeerConnectionStateClosed; seq++ {
+			for level, track := range tracks {
+				// All of them are keyframes, so every switch happens at once.
+				pkt := &rtp.Packet{Header: rtp.Header{Version: 2, Marker: true, SequenceNumber: seq + uint16(level)*20_000, Timestamp: uint32(seq) * 1800}, Payload: []byte{0x10, 0, byte(level)}}
+				_ = pkt.SetExtension(ids[sdp.SDESMidURI], []byte("0"))
+				_ = pkt.SetExtension(ids[sdp.SDESRTPStreamIDURI], []byte(track.RID()))
+				_ = track.WriteRTP(pkt)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+}
+
+func TestSizesSwitchWithoutASeam(t *testing.T) {
+	s := newSFU(t)
+	owner := s.Join("room", "owner", true, true, func(string, map[string]any) {})
+	var mu sync.Mutex
+	var problem string
+	seen := make(chan byte, 1000)
+	var last *rtp.Packet
+	v := view(t, s, "room", "viewer", func(pkt *rtp.Packet) {
+		mu.Lock()
+		defer mu.Unlock()
+		if last != nil && (pkt.SequenceNumber != last.SequenceNumber+1 || int32(pkt.Timestamp-last.Timestamp) < 0) {
+			problem = fmt.Sprintf("%d at %d followed %d at %d", pkt.SequenceNumber, pkt.Timestamp, last.SequenceNumber, last.Timestamp)
+		}
+		last = pkt
+		if len(pkt.Payload) > 2 { // Padding has none.
+			select {
+			case seen <- pkt.Payload[2]:
+			default:
+			}
+		}
+	})
+	v.peer.Watch("owner", true)
+	publishSizes(t, owner, KindScreen)
+	for _, c := range []struct {
+		quality string
+		level   byte
+	}{{"low", levelLow}, {"high", levelHigh}, {"medium", levelMedium}, {"auto", levelHigh}} {
+		v.peer.SetQuality("owner", KindScreen, c.quality)
+		deadline := time.After(20 * time.Second)
+		for got := byte(255); got != c.level; {
+			select {
+			case got = <-seen:
+			case <-deadline:
+				t.Fatalf("%s: still receiving size %d", c.quality, got)
+			}
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if problem != "" {
+		t.Error(problem)
 	}
 }

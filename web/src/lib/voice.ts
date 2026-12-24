@@ -4,7 +4,7 @@
 import { create } from "zustand";
 import { playSound } from "./notify.ts";
 import { loadPrefs, setPrefs, usePrefs } from "./prefs.ts";
-import { autoKbps, codecOrder, tuneCodec, type StreamOptions } from "./quality.ts";
+import { autoKbps, codecOrder, tuneCodec, videoEncodings, type StreamOptions } from "./quality.ts";
 import { findChannel, get, toast } from "./store.ts";
 
 type Group = "mic" | "camera" | "screen";
@@ -22,6 +22,15 @@ interface VoiceStore {
   watching: Record<string, boolean>; // By user id.
   stats: Record<string, string>; // By "userId_kind".
   ping: number;
+  sizes: Record<string, VideoSizes>; // By "userId_kind".
+  quality: Record<string, Quality>; // Chosen by hand, by "userId_kind".
+}
+
+export type Quality = "auto" | "high" | "medium" | "low";
+export const QUALITIES = ["low", "medium", "high"] as const; // As numbered by the server.
+interface VideoSizes {
+  levels: number; // One bit per available size.
+  current: number; // -1 before the first picture.
 }
 
 export const useVoice = create<VoiceStore>(() => ({
@@ -37,6 +46,8 @@ export const useVoice = create<VoiceStore>(() => ({
   watching: {},
   stats: {},
   ping: 0,
+  sizes: {},
+  quality: {},
 }));
 const v = useVoice.getState;
 const update = useVoice.setState;
@@ -95,7 +106,7 @@ function closeConnections() {
   for (const done of Object.values(answers)) done(null);
   answers = {};
   for (const key of [...outputs.keys()]) stopOutput(key);
-  update({ remote: {}, speaking: {}, stats: {}, ping: 0 });
+  update({ remote: {}, speaking: {}, stats: {}, ping: 0, sizes: {} });
 }
 
 function finish() {
@@ -103,7 +114,7 @@ function finish() {
   for (const s of [mic, v().camera, v().screen]) s?.getTracks().forEach((t) => t.stop());
   mic = micMeter = null;
   screenOptions = null;
-  update({ channelId: "", state: "idle", camera: null, screen: null, watching: {}, talking: false });
+  update({ channelId: "", state: "idle", camera: null, screen: null, watching: {}, talking: false, quality: {} });
 }
 
 export function onDisconnected() {
@@ -154,6 +165,9 @@ export function handle(op: string, d: any) {
     case "voice_offer":
       receiveQueue = receiveQueue.then(() => receive(d.sdp, d.session)).catch((e) => console.error("receive", e));
       break;
+    case "voice_quality":
+      update((s) => ({ sizes: { ...s.sizes, [d.key]: { levels: d.levels, current: d.current } } }));
+      break;
     case "voice_answer":
       answers[d.group as Group]?.(d.sdp);
       break;
@@ -177,6 +191,7 @@ async function startCall() {
   if (mic) await publish("mic", mic, { kbps: bitrate / 1000 });
   if (camera) await publishCamera();
   if (screen) await publishScreen();
+  for (const key of Object.keys(v().quality)) sendQuality(key);
   for (const id of Object.keys(watching)) if (watching[id]) signal("voice_watch", { user_id: id, on: true });
 }
 
@@ -206,6 +221,7 @@ export function onVoiceStates() {
 
 interface VideoOptions {
   kbps: number;
+  height?: number;
   fps?: number;
   mode?: "motion" | "detail";
   codec?: string;
@@ -222,7 +238,9 @@ async function publish(group: Group, stream: MediaStream, o: VideoOptions): Prom
     if (video) track.contentHint = o.mode ?? "motion";
     const tr = pc.addTransceiver(track, {
       direction: "sendonly",
-      sendEncodings: [video ? { maxBitrate: o.kbps * 1000, maxFramerate: o.fps } : { maxBitrate: group === "mic" ? bitrate : 320_000 }],
+      sendEncodings: video
+        ? videoEncodings(o.height ?? 0, o.fps ?? 30, o.kbps, get().settings.max_stream_kbps)
+        : [{ maxBitrate: group === "mic" ? bitrate : 320_000 }],
     });
     kinds.set(tr, group === "screen" && !video ? "screenaudio" : group);
     if (video) preferCodecs(tr, codecOrder(o.codec ?? "auto", o.fps ?? 30));
@@ -394,7 +412,7 @@ export async function startCamera() {
 
 function publishCamera() {
   const { height = 720, frameRate = 30 } = v().camera!.getVideoTracks()[0].getSettings();
-  return publish("camera", v().camera!, { kbps: autoKbps(height, frameRate, get().settings.max_stream_kbps), fps: frameRate });
+  return publish("camera", v().camera!, { kbps: autoKbps(height, frameRate, get().settings.max_stream_kbps), height, fps: frameRate });
 }
 
 export function stopCamera() {
@@ -448,7 +466,7 @@ function publishScreen() {
   const limit = get().settings.max_stream_kbps;
   const height = v().screen!.getVideoTracks()[0].getSettings().height ?? (o.height || 1080);
   const kbps = o.kbps ? Math.min(o.kbps, limit) : autoKbps(height, o.fps, limit);
-  return publish("screen", v().screen!, { kbps, fps: o.fps, mode: o.mode, codec: o.codec });
+  return publish("screen", v().screen!, { kbps, height, fps: o.fps, mode: o.mode, codec: o.codec });
 }
 
 export function stopScreen() {
@@ -463,6 +481,16 @@ export function watch(userId: string, on: boolean) {
   const { [userId]: _, ...rest } = v().watching;
   update({ watching: on ? { ...rest, [userId]: true } : rest });
   signal("voice_watch", { user_id: userId, on });
+}
+
+export function setQuality(key: string, quality: Quality) {
+  update((s) => ({ quality: { ...s.quality, [key]: quality } }));
+  sendQuality(key);
+}
+
+function sendQuality(key: string) {
+  const [user_id, group] = key.split("_");
+  signal("voice_quality", { user_id, group, quality: v().quality[key] });
 }
 
 // ---- Receiving ----
@@ -562,6 +590,39 @@ setInterval(() => {
   if (Object.keys(old).join() !== Object.keys(speaking).join()) update({ speaking });
 }, 120);
 
+/**
+ * Sending several sizes takes more work. If this computer can't keep up, send only
+ * the full size: a smooth stream for most viewers beats a choppy one for all.
+ */
+const strain = new WeakMap<RTCPeerConnection, { ticks: number; encoded: Map<number, number>; at: number }>();
+async function easeEncoding(pc: RTCPeerConnection | undefined, report: Map<string, any>) {
+  const sender = pc?.getSenders().find((s) => s.track?.kind === "video");
+  const params = sender?.getParameters();
+  if (!pc || !sender || !params || params.encodings.filter((e) => e.active !== false).length < 2) return;
+  const s = strain.get(pc) ?? { ticks: 0, encoded: new Map(), at: 0 };
+  strain.set(pc, s);
+  const now = performance.now();
+  let source = 0;
+  let cpu = false;
+  let busy = 0; // Share of the time spent encoding.
+  let full: any;
+  for (const r of report.values()) {
+    if (r.type === "media-source" && r.kind === "video") source = r.framesPerSecond ?? 0;
+    if (r.type !== "outbound-rtp" || r.kind !== "video") continue;
+    if (r.rid === "f") full = r;
+    cpu ||= r.qualityLimitationReason === "cpu";
+    busy = Math.max(busy, (r.totalEncodeTime - (s.encoded.get(r.ssrc) ?? r.totalEncodeTime)) / ((now - s.at) / 1000));
+    s.encoded.set(r.ssrc, r.totalEncodeTime ?? 0);
+  }
+  s.at = now;
+  const dropping = full?.framesPerSecond > 0 && full.framesPerSecond < source * 0.6 && busy > 0.6;
+  s.ticks = cpu || dropping ? s.ticks + 1 : 0;
+  if (s.ticks < 4) return;
+  for (const e of params.encodings) e.active = e.rid === "f";
+  await sender.setParameters(params).catch(() => {});
+  toast("Your computer can't encode several sizes at once, so everyone now gets your full-size video. A lower resolution would let slower viewers keep up.");
+}
+
 const lastBytes = new Map<string, { bytes: number; at: number }>();
 setInterval(async () => {
   if (!session) return;
@@ -569,15 +630,23 @@ setInterval(async () => {
   let ping = 0;
   const collect = async (pc: RTCPeerConnection | undefined | null, keyOf: (r: any) => string) => {
     if (!pc || pc.connectionState === "closed") return;
-    (await pc.getStats()).forEach((r: any) => {
+    const report = await pc.getStats();
+    const videos: { key: string; r: any; mbps: number }[] = [];
+    report.forEach((r: any) => {
       if (r.type === "candidate-pair" && r.nominated && r.currentRoundTripTime !== undefined) ping ||= Math.max(1, Math.round(r.currentRoundTripTime * 1000));
       if ((r.type !== "inbound-rtp" && r.type !== "outbound-rtp") || r.kind !== "video" || !r.frameHeight) return;
       const bytes = r.bytesReceived ?? r.bytesSent;
       const last = lastBytes.get(r.id + r.ssrc);
       lastBytes.set(r.id + r.ssrc, { bytes, at: r.timestamp });
       const mbps = last && r.timestamp > last.at ? ((bytes - last.bytes) * 8) / (r.timestamp - last.at) / 1000 : 0;
-      stats[keyOf(r)] = `${r.frameWidth}×${r.frameHeight} · ${Math.round(r.framesPerSecond ?? 0)} fps · ${mbps.toFixed(1)} Mbps`;
+      videos.push({ key: keyOf(r), r, mbps });
     });
+    // What we send can come in several sizes: show the largest, and the total bitrate.
+    for (const { key, r } of videos.sort((a, b) => a.r.frameHeight - b.r.frameHeight)) {
+      const total = videos.filter((o) => o.key === key).reduce((n, o) => n + o.mbps, 0);
+      stats[key] = `${r.frameWidth}×${r.frameHeight} · ${Math.round(r.framesPerSecond ?? 0)} fps · ${total.toFixed(1)} Mbps`;
+    }
+    if (pc === senders.camera || pc === senders.screen) await easeEncoding(pc, report as unknown as Map<string, any>);
   };
   const me = get().me.id;
   await collect(senders.mic, () => "");

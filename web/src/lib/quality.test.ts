@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { autoKbps, clampOptions, codecOrder, heightChoices, tuneCodec } from "./quality.ts";
+import { autoKbps, clampOptions, codecOrder, heightChoices, tuneCodec, videoEncodings } from "./quality.ts";
 import type { Settings } from "./types.ts";
 
 const settings = { max_stream_height: 2160, max_stream_fps: 60, max_stream_kbps: 50_000 } as Settings;
@@ -17,6 +17,17 @@ test("choices stop at the instance limit", () => {
   assert.equal(heightChoices(settings).at(-1), 2160);
   const o = { height: 4320, fps: 240, mode: "motion" as const, codec: "auto", kbps: 90_000, audio: true };
   assert.deepEqual(clampOptions(o, settings), { ...o, height: 2160, fps: 60, kbps: 50_000 });
+});
+
+test("large videos are sent in several sizes", () => {
+  const kbps = (h: number, fps = 60) => videoEncodings(h, fps, autoKbps(h, fps, 50_000), 50_000).map((e) => Math.round(e.maxBitrate! / 1000));
+  assert.deepEqual(kbps(2160), [1200, 10_000, 39_800]);
+  assert.equal(kbps(720).length, 2);
+  assert.equal(kbps(480).length, 1);
+  assert.equal(videoEncodings(480, 30, 1000, 50_000)[0].rid, undefined);
+  // The smaller sizes stay smaller when the bitrate is set low by hand.
+  assert.deepEqual(videoEncodings(2160, 60, 5000, 50_000).map((e) => e.maxBitrate! / 1000), [1000, 2000, 5000]);
+  assert.deepEqual(videoEncodings(1080, 60, 10_000, 50_000).map((e) => e.maxFramerate), [30, 60, 60]);
 });
 
 test("codec order", () => {

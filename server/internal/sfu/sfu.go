@@ -1,6 +1,7 @@
 // Package sfu is a small selective forwarding unit: every participant uploads
 // each of their streams once and the server relays the untouched packets to the
-// people watching. Nothing is transcoded, so quality is decided by the sender.
+// people watching. Nothing is transcoded. Browsers send video in up to three
+// sizes, and each viewer is relayed the largest one their connection can take.
 //
 // Signalling model, per participant:
 //   - Publishing uses one short-lived PeerConnection per group ("mic", "camera",
@@ -8,6 +9,9 @@
 //     closes the connection. Publisher connections are never renegotiated.
 //   - Receiving uses one long-lived PeerConnection where the server is the
 //     offerer and renegotiates whenever the set of forwarded tracks changes.
+//
+// Choosing sizes: link.go measures a viewer's connection, adapt.go decides, and
+// downtrack.go switches between sizes without the viewer noticing a seam.
 package sfu
 
 import (
@@ -16,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"strings"
 	"sync"
@@ -155,7 +160,9 @@ func (s *SFU) watchIPs() {
 	}
 }
 
-func (s *SFU) newPC() (*webrtc.PeerConnection, error) {
+// newPC creates a connection. The one a viewer receives on comes with a link
+// that measures it; publishers' connections have none.
+func (s *SFU) newPC(viewer *link) (*webrtc.PeerConnection, error) {
 	se := webrtc.SettingEngine{}
 	se.SetICEUDPMux(s.udpMux)
 	se.SetICETCPMux(s.tcpMux)
@@ -198,7 +205,16 @@ func (s *SFU) newPC() (*webrtc.PeerConnection, error) {
 	if err := me.RegisterDefaultCodecs(); err != nil {
 		return nil, err
 	}
+	if err := webrtc.ConfigureSimulcastExtensionHeaders(me); err != nil {
+		return nil, err
+	}
 	reg := &interceptor.Registry{}
+	if viewer != nil {
+		reg.Add(&linkInterceptor{link: viewer})
+		if err := webrtc.ConfigureTWCCHeaderExtensionSender(me, reg); err != nil {
+			return nil, err
+		}
+	}
 	if err := webrtc.ConfigureNackWithOptions(me, reg,
 		[]nack.GeneratorOption{nack.GeneratorSize(nackBuffer)},
 		nack.ResponderSize(nackBuffer)); err != nil {
@@ -208,8 +224,10 @@ func (s *SFU) newPC() (*webrtc.PeerConnection, error) {
 		return nil, err
 	}
 	// Bandwidth feedback, which lets the sending browser ramp up to high bitrates.
-	if err := webrtc.ConfigureTWCCSender(me, reg); err != nil {
-		return nil, err
+	if viewer == nil {
+		if err := webrtc.ConfigureTWCCSender(me, reg); err != nil {
+			return nil, err
+		}
 	}
 	api := webrtc.NewAPI(webrtc.WithMediaEngine(me), webrtc.WithInterceptorRegistry(reg), webrtc.WithSettingEngine(se))
 	return api.NewPeerConnection(webrtc.Configuration{BundlePolicy: webrtc.BundlePolicyMaxBundle})
@@ -217,17 +235,70 @@ func (s *SFU) newPC() (*webrtc.PeerConnection, error) {
 
 type trackKey struct{ owner, kind string }
 
+// pubTrack is something a participant sends. Audio goes to everyone through one
+// shared local track. Video has a downTrack for every viewer.
 type pubTrack struct {
-	key     trackKey
-	group   string
-	local   *webrtc.TrackLocalStaticRTP
-	ssrc    webrtc.SSRC
-	video   bool
-	pub     *publication
-	room    *room
-	lastPLI time.Time
-	// A throttled keyframe request is waiting to go out.
-	pliPending bool
+	key   trackKey
+	group string
+	codec webrtc.RTPCodecCapability
+	local *webrtc.TrackLocalStaticRTP // Nil for video.
+	pub   *publication
+
+	mu    sync.RWMutex
+	sizes [levels]*size
+	downs map[*downTrack]bool
+}
+
+// size is one of the resolutions a video is sent in.
+type size struct {
+	pc   *webrtc.PeerConnection
+	ssrc webrtc.SSRC
+
+	mu       sync.Mutex
+	lastAt   time.Time
+	bytes    int
+	since    time.Time
+	rate     float64
+	lastPLI  time.Time
+	pliQueue bool // A throttled keyframe request is waiting to go out.
+}
+
+// count keeps a peak bitrate that falls slowly, so a screen that is briefly
+// still isn't mistaken for a cheap stream.
+func (z *size) count(n int, now time.Time) {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	z.lastAt = now
+	z.bytes += n
+	if z.since.IsZero() {
+		z.since = now
+	} else if d := now.Sub(z.since); d >= 500*time.Millisecond {
+		z.rate = max(float64(z.bytes)*8/d.Seconds(), z.rate*0.95)
+		z.bytes, z.since = 0, now
+	}
+}
+
+// info reports the sizes that are arriving. A streamer whose upload or
+// computer can't keep up stops sending some of them.
+func (t *pubTrack) info() (out [levels]levelInfo) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var at [levels]time.Time
+	var newest time.Time
+	for l, z := range t.sizes {
+		if z != nil {
+			z.mu.Lock()
+			at[l], out[l].rate = z.lastAt, z.rate
+			z.mu.Unlock()
+			if at[l].After(newest) {
+				newest = at[l]
+			}
+		}
+	}
+	for l := range out {
+		out[l].live = !at[l].IsZero() && newest.Sub(at[l]) < 1200*time.Millisecond
+	}
+	return out
 }
 
 type publication struct {
@@ -254,6 +325,10 @@ type Peer struct {
 	watching map[string]bool
 	sub      *webrtc.PeerConnection
 	senders  map[trackKey]*webrtc.RTPSender
+	downs    map[trackKey]*downTrack
+	quality  map[trackKey]int // Sizes chosen by hand.
+	link     *link
+	done     chan struct{}
 	sent     map[trackKey]*pubTrack
 	dirty    bool // Another negotiation is needed once the current one ends.
 	closed   bool
@@ -265,6 +340,7 @@ func (s *SFU) Join(roomID, userID string, canSpeak, canVideo bool, send func(str
 		id: userID, sfu: s, send: send,
 		pubs: map[string]*publication{}, watching: map[string]bool{},
 		senders: map[trackKey]*webrtc.RTPSender{}, sent: map[trackKey]*pubTrack{},
+		downs: map[trackKey]*downTrack{}, quality: map[trackKey]int{}, done: make(chan struct{}),
 	}
 	p.canSpeak.Store(canSpeak)
 	p.canVideo.Store(canVideo)
@@ -295,6 +371,7 @@ func (p *Peer) Close() {
 		return
 	}
 	p.closed = true
+	close(p.done)
 	var pcs []*webrtc.PeerConnection
 	for g := range p.pubs {
 		pcs = append(pcs, p.dropPub(g))
@@ -340,7 +417,7 @@ func (p *Peer) Publish(group, sdp string, kinds map[string]string) (string, erro
 			return "", errors.New("unknown track kind")
 		}
 	}
-	pc, err := p.sfu.newPC()
+	pc, err := p.sfu.newPC(nil)
 	if err != nil {
 		return "", err
 	}
@@ -439,17 +516,16 @@ func (p *Peer) dropPub(group string) *webrtc.PeerConnection {
 	return pub.pc
 }
 
+// Browsers name the sizes of a stream q(uarter), h(alf) and f(ull).
+var ridLevels = map[string]int{"q": levelLow, "h": levelMedium, "f": levelHigh, "": levelHigh}
+
 func (p *Peer) forward(pub *publication, group, kind string, remote *webrtc.TrackRemote) {
-	local, err := webrtc.NewTrackLocalStaticRTP(remote.Codec().RTPCodecCapability, kind, p.id+"_"+kind)
-	if err != nil {
-		slog.Error("create forwarded track", "err", err)
+	level, ok := ridLevels[remote.RID()]
+	if !ok {
 		return
 	}
-	t := &pubTrack{
-		key: trackKey{p.id, kind}, group: group, local: local, ssrc: remote.SSRC(),
-		video: remote.Kind() == webrtc.RTPCodecTypeVideo, pub: pub, room: p.room,
-	}
-	r := p.room
+	key, r := trackKey{p.id, kind}, p.room
+	var z *size
 	r.mu.Lock()
 	// The client can't send media before it has our answer, which Publish only
 	// returns once the publication is stored, so a mismatch means it was replaced.
@@ -457,14 +533,34 @@ func (p *Peer) forward(pub *publication, group, kind string, remote *webrtc.Trac
 		r.mu.Unlock()
 		return
 	}
-	r.tracks[t.key] = t
-	r.syncAll()
+	t := r.tracks[key]
+	if t == nil || t.pub != pub {
+		t = &pubTrack{key: key, group: group, codec: remote.Codec().RTPCodecCapability, pub: pub, downs: map[*downTrack]bool{}}
+	}
+	if remote.Kind() == webrtc.RTPCodecTypeVideo {
+		z = &size{pc: pub.pc, ssrc: remote.SSRC()}
+		t.mu.Lock()
+		t.sizes[level] = z
+		t.mu.Unlock()
+	} else {
+		local, err := webrtc.NewTrackLocalStaticRTP(t.codec, kind, p.id+"_"+kind)
+		if err != nil {
+			r.mu.Unlock()
+			slog.Error("create forwarded track", "err", err)
+			return
+		}
+		t.local = local
+	}
+	if r.tracks[key] != t {
+		r.tracks[key] = t
+		r.syncAll()
+	}
 	r.mu.Unlock()
 
 	defer func() {
 		r.mu.Lock()
-		if r.tracks[t.key] == t {
-			delete(r.tracks, t.key)
+		if r.tracks[key] == t {
+			delete(r.tracks, key)
 			r.syncAll()
 		}
 		r.mu.Unlock()
@@ -480,9 +576,19 @@ func (p *Peer) forward(pub *publication, group, kind string, remote *webrtc.Trac
 		// Extension ids are negotiated per connection; the interceptors add
 		// the ones each receiver expects.
 		pkt.Extension, pkt.Extensions = false, nil
-		if err := local.WriteRTP(pkt); err != nil && !errors.Is(err, io.ErrClosedPipe) {
-			slog.Debug("forward packet", "err", err)
+		if z == nil {
+			if err := t.local.WriteRTP(pkt); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+				slog.Debug("forward packet", "err", err)
+			}
+			continue
 		}
+		now := time.Now()
+		z.count(pkt.MarshalSize(), now)
+		t.mu.RLock()
+		for d := range t.downs {
+			d.write(level, pkt, now)
+		}
+		t.mu.RUnlock()
 	}
 }
 
@@ -522,6 +628,12 @@ func (p *Peer) sync() {
 			if err := p.sub.RemoveTrack(p.senders[k]); err != nil {
 				slog.Debug("remove track", "err", err)
 			}
+			if d := p.downs[k]; d != nil {
+				t.mu.Lock()
+				delete(t.downs, d)
+				t.mu.Unlock()
+				delete(p.downs, k)
+			}
 			delete(p.sent, k)
 			delete(p.senders, k)
 			changed = true
@@ -532,21 +644,47 @@ func (p *Peer) sync() {
 			continue
 		}
 		if p.sub == nil {
-			pc, err := p.sfu.newPC()
+			p.link = newLink()
+			pc, err := p.sfu.newPC(p.link)
 			if err != nil {
 				slog.Error("create receiving connection", "err", err)
 				return
 			}
 			p.sub = pc
+			go p.adapt()
 		}
-		sender, err := p.sub.AddTrack(t.local)
+		var d *downTrack
+		local := t.local
+		if local == nil {
+			pinned, ok := p.quality[k]
+			if !ok {
+				pinned = levelAuto
+			}
+			var err error
+			if d, err = newDownTrack(t, pinned); err != nil {
+				slog.Error("create forwarded track", "err", err)
+				continue
+			}
+			local = d.local
+		}
+		sender, err := p.sub.AddTrack(local)
 		if err != nil {
 			slog.Error("add track", "err", err)
 			continue
 		}
+		if d != nil {
+			d.link = p.link
+			if enc := sender.GetParameters().Encodings; len(enc) > 0 {
+				d.ssrc = uint32(enc[0].SSRC)
+			}
+			p.downs[k] = d
+			t.mu.Lock()
+			t.downs[d] = true
+			t.mu.Unlock()
+		}
 		p.sent[k], p.senders[k] = t, sender
 		changed = true
-		go p.readFeedback(t, sender)
+		go readFeedback(d, sender)
 	}
 	if changed {
 		p.negotiate()
@@ -583,8 +721,8 @@ func (p *Peer) Answer(sdp string) error {
 	if err != nil {
 		return err
 	}
-	for _, t := range p.sent {
-		t.requestKeyframe()
+	for _, d := range p.downs {
+		d.refresh()
 	}
 	if p.dirty {
 		p.negotiate()
@@ -592,8 +730,98 @@ func (p *Peer) Answer(sdp string) error {
 	return nil
 }
 
-// readFeedback relays keyframe requests from a viewer to the publisher.
-func (p *Peer) readFeedback(t *pubTrack, sender *webrtc.RTPSender) {
+// SetQuality pins the size of a video, or goes back to choosing automatically.
+func (p *Peer) SetQuality(owner, kind, quality string) {
+	level, ok := map[string]int{"auto": levelAuto, "low": levelLow, "medium": levelMedium, "high": levelHigh}[quality]
+	if !ok || kind != KindCamera && kind != KindScreen {
+		return
+	}
+	key := trackKey{owner, kind}
+	p.room.mu.Lock()
+	defer p.room.mu.Unlock()
+	if p.closed || p.room.peers[owner] == nil {
+		return
+	}
+	if level == levelAuto {
+		delete(p.quality, key)
+	} else {
+		p.quality[key] = level
+	}
+	if d := p.downs[key]; d != nil {
+		d.mu.Lock()
+		d.pinned = level
+		d.mu.Unlock()
+	}
+}
+
+// adapt keeps every video this peer receives at a size their connection can take.
+func (p *Peer) adapt() {
+	const pace, decide = 5 * time.Millisecond, 100 * time.Millisecond
+	var a adapter
+	padding, decided, padded := 0.0, time.Time{}, time.Now()
+	timer := time.NewTimer(decide)
+	defer timer.Stop()
+	var downs map[trackKey]*downTrack
+	for {
+		select {
+		case <-p.done:
+			return
+		case <-timer.C:
+		}
+		now := time.Now()
+		if now.Sub(decided) >= decide {
+			decided = now
+			p.room.mu.Lock()
+			downs = maps.Clone(p.downs)
+			p.room.mu.Unlock()
+			padding = p.decide(&a, now, downs)
+		}
+		if padding > 0 {
+			if d := downs[a.probeKey.(trackKey)]; d != nil {
+				d.pad(int(padding / 8 * now.Sub(padded).Seconds()))
+			}
+			timer.Reset(pace)
+		} else {
+			timer.Reset(decide)
+		}
+		padded = now
+	}
+}
+
+func (p *Peer) decide(a *adapter, now time.Time, downs map[trackKey]*downTrack) float64 {
+	streams := make(map[any]*adaptStream, len(downs))
+	for k, d := range downs {
+		info := d.track.info() // Not under d.mu: forwarding takes the locks the other way round.
+		d.mu.Lock()
+		streams[k] = &adaptStream{levels: info, level: d.target, pinned: d.pinned, screen: k.kind == KindScreen}
+		d.mu.Unlock()
+	}
+	padding := a.step(now, p.link.status(now), streams)
+	for k, d := range downs {
+		s := streams[k]
+		d.aim(s.level, s.hurry)
+		live := 0
+		for l, info := range s.levels {
+			if info.live {
+				live |= 1 << l
+			}
+		}
+		d.mu.Lock()
+		news := [2]int{live, d.current + 1}
+		changed := d.told != news
+		d.told = news
+		current := d.current
+		d.mu.Unlock()
+		if changed {
+			p.send("voice_quality", map[string]any{"key": k.owner + "_" + k.kind, "levels": live, "current": current})
+		}
+	}
+	return padding
+}
+
+// readFeedback relays keyframe requests from a viewer to the publisher. It also
+// has to run for audio, because reading is what feeds the interceptors.
+func readFeedback(d *downTrack, sender *webrtc.RTPSender) {
 	for {
 		pkts, _, err := sender.ReadRTCP()
 		if err != nil {
@@ -602,35 +830,41 @@ func (p *Peer) readFeedback(t *pubTrack, sender *webrtc.RTPSender) {
 		for _, pkt := range pkts {
 			switch pkt.(type) {
 			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
-				p.room.mu.Lock()
-				t.requestKeyframe()
-				p.room.mu.Unlock()
+				if d != nil {
+					d.refresh()
+				}
 			}
 		}
 	}
 }
 
-// requestKeyframe asks the publisher for a full frame, at most once per
-// keyframeSpacing. Requests in between are answered at the end of that period
-// rather than dropped, or the viewer who asked could be left with a black tile.
-// Room lock held.
-func (t *pubTrack) requestKeyframe() {
-	if !t.video || t.pliPending {
+// requestKeyframe asks the publisher for a full frame of one size, at most once
+// per keyframeSpacing. Requests in between are answered at the end of that
+// period rather than dropped, or the viewer who asked could be left with a black tile.
+func (t *pubTrack) requestKeyframe(level int) {
+	t.mu.RLock()
+	z := t.sizes[level]
+	t.mu.RUnlock()
+	if z == nil {
 		return
 	}
-	pc, ssrc := t.pub.pc, uint32(t.ssrc)
-	pli := func() { _ = pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: ssrc}}) }
-	wait := keyframeSpacing - time.Since(t.lastPLI)
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	if z.pliQueue {
+		return
+	}
+	pli := func() { _ = z.pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(z.ssrc)}}) }
+	wait := keyframeSpacing - time.Since(z.lastPLI)
 	if wait <= 0 {
-		t.lastPLI = time.Now()
+		z.lastPLI = time.Now()
 		go pli()
 		return
 	}
-	t.pliPending = true
+	z.pliQueue = true
 	time.AfterFunc(wait, func() {
-		t.room.mu.Lock()
-		t.pliPending, t.lastPLI = false, time.Now()
-		t.room.mu.Unlock()
+		z.mu.Lock()
+		z.pliQueue, z.lastPLI = false, time.Now()
+		z.mu.Unlock()
 		pli()
 	})
 }
