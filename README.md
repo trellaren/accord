@@ -1,6 +1,6 @@
 # Accord
 
-Accord is a chat, voice and streaming server you host yourself. It works the way Discord does, without ads, tracking or a paid tier. Everyone on your instance gets the same features, and you set the limits.
+Accord is a chat, voice and streaming server you host yourself. It works the way Discord does, without ads, tracking or a paid tier. Everyone on your instance gets every feature, and you set the limits.
 
 It's one program: a Go server with the web client, an SQLite database and the voice server built in. People use it from a browser, on a computer or a phone.
 
@@ -15,16 +15,18 @@ It's one program: a Go server with the web client, an SQLite database and the vo
 
 ### Default limits
 
-These apply to everyone. Change them under **Settings → Instance**.
+Change these under **Settings → Instance**.
 
 | | Default | Can be raised to |
 |---|---|---|
-| Upload size, per file | 1 GB | whatever fits on your disk |
+| Upload size, per file | 550 MB | whatever fits on your disk |
 | Storage per person | unlimited | – |
 | Message length | 4,000 characters | 20,000 |
 | Streams and cameras | 4K, 60 fps, 50 Mbps | 8K, 240 fps, 200 Mbps |
 | Voice channel audio | 128 kbps | 510 kbps, per channel |
 | Custom emoji | unlimited | – |
+
+To lift the limits for particular people, yourself included, press **Remove limits** next to their name under **Settings → Users**. They can then upload files of any size that fits on the disk, with no storage limit, and use the highest message and stream settings in the last column. Being an administrator doesn't do this by itself.
 
 A stream only looks as good as the streamer's upload speed and video encoder allow. 4K at 60 fps takes a GPU with hardware encoding and about 40 Mbps of upload.
 

@@ -173,12 +173,12 @@ func (a *App) listMessages(r *http.Request, me *session) (any, error) {
 	return older("<", "~", limit) // "~" sorts after every id.
 }
 
-func (a *App) checkContent(content string, hasFiles bool) (string, error) {
+func (a *App) checkContent(me *session, content string, hasFiles bool) (string, error) {
 	content = strings.TrimSpace(strings.ToValidUTF8(content, "\uFFFD"))
 	if content == "" && !hasFiles {
 		return "", badRequest("Write something first.")
 	}
-	if maxLen := a.config().MaxMessageLength; utf8.RuneCountInString(content) > maxLen {
+	if maxLen := a.configFor(me.Uncapped).MaxMessageLength; utf8.RuneCountInString(content) > maxLen {
 		return "", badRequest("Messages can be up to " + strconv.Itoa(maxLen) + " characters.")
 	}
 	return content, nil
@@ -216,7 +216,7 @@ func (a *App) sendMessage(r *http.Request, me *session) (any, error) {
 	if len(in.Attachments) > maxAttachments {
 		return nil, badRequest("You can attach up to 10 files to a message.")
 	}
-	content, err := a.checkContent(in.Content, len(in.Attachments) > 0)
+	content, err := a.checkContent(me, in.Content, len(in.Attachments) > 0)
 	if err != nil {
 		return nil, err
 	}
@@ -339,7 +339,7 @@ func (a *App) editMessage(r *http.Request, me *session) (any, error) {
 	if err := readJSON(r, &in); err != nil {
 		return nil, err
 	}
-	content, err := a.checkContent(in.Content, len(m.Attachments) > 0)
+	content, err := a.checkContent(me, in.Content, len(m.Attachments) > 0)
 	if err != nil {
 		return nil, err
 	}

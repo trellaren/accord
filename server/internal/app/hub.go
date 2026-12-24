@@ -175,7 +175,7 @@ func (a *App) ready(ctx context.Context, me *session) (map[string]any, error) {
 		return nil, err
 	}
 	return map[string]any{
-		"user": me.User, "is_admin": me.IsAdmin, "status": me.Status, "settings": a.config(),
+		"user": me.User, "is_admin": me.IsAdmin, "status": me.Status, "settings": a.configFor(me.Uncapped),
 		"guilds": guilds, "dms": dms, "voice": voice, "presence": presence, "read_states": reads,
 	}, nil
 }

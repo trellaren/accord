@@ -108,13 +108,12 @@ func (a *App) sweepSoon() {
 
 // ---- Settings ----
 
-// Settings are instance-wide and edited in the admin panel. The defaults match
-// or exceed what Discord charges for: 1 GB uploads, 4000 character messages and
-// 4K 60 fps streams for everyone.
+// Settings are instance-wide and edited in the admin panel. The defaults give
+// everyone 550 MB uploads, 4000 character messages and 4K 60 fps streams.
 type Settings struct {
 	Name             string `json:"name"`
-	Registration     string `json:"registration"` // open, invite or closed
-	MaxUploadBytes   int64  `json:"max_upload_bytes"`
+	Registration     string `json:"registration"`     // open, invite or closed
+	MaxUploadBytes   int64  `json:"max_upload_bytes"` // 0 = unlimited, only through uncapped
 	UserQuotaBytes   int64  `json:"user_quota_bytes"` // 0 = unlimited
 	MaxMessageLength int    `json:"max_message_length"`
 	MaxStreamHeight  int    `json:"max_stream_height"`
@@ -122,10 +121,18 @@ type Settings struct {
 	MaxStreamKbps    int    `json:"max_stream_kbps"`
 }
 
+// The highest limits an admin can set.
+const (
+	maxMessageLength = 20_000
+	maxStreamHeight  = 4320
+	maxStreamFPS     = 240
+	maxStreamKbps    = 200_000
+)
+
 func defaultSettings() Settings {
 	return Settings{
 		Name: "Accord", Registration: "invite",
-		MaxUploadBytes: 1 << 30, MaxMessageLength: 4000,
+		MaxUploadBytes: 550 << 20, MaxMessageLength: 4000,
 		MaxStreamHeight: 2160, MaxStreamFPS: 60, MaxStreamKbps: 50_000,
 	}
 }
@@ -140,16 +147,33 @@ func (s Settings) validate() error {
 		return badRequest("The upload limit must be at least 1 MB.")
 	case s.UserQuotaBytes < 0:
 		return badRequest("The storage quota can't be negative.")
-	case s.MaxMessageLength < 100 || s.MaxMessageLength > 20_000:
+	case s.MaxMessageLength < 100 || s.MaxMessageLength > maxMessageLength:
 		return badRequest("The message length must be 100 to 20,000 characters.")
-	case s.MaxStreamHeight < 360 || s.MaxStreamHeight > 4320:
+	case s.MaxStreamHeight < 360 || s.MaxStreamHeight > maxStreamHeight:
 		return badRequest("The stream resolution must be 360p to 4320p.")
-	case s.MaxStreamFPS < 5 || s.MaxStreamFPS > 240:
+	case s.MaxStreamFPS < 5 || s.MaxStreamFPS > maxStreamFPS:
 		return badRequest("The stream frame rate must be 5 to 240.")
-	case s.MaxStreamKbps < 500 || s.MaxStreamKbps > 200_000:
+	case s.MaxStreamKbps < 500 || s.MaxStreamKbps > maxStreamKbps:
 		return badRequest("The stream bitrate must be 500 to 200,000 kbps.")
 	}
 	return nil
+}
+
+// uncapped lifts every limit as far as Accord can go, for accounts an admin
+// marked. Uploads are then bounded only by free disk space.
+func (s Settings) uncapped() Settings {
+	s.MaxUploadBytes, s.UserQuotaBytes = 0, 0
+	s.MaxMessageLength = maxMessageLength
+	s.MaxStreamHeight, s.MaxStreamFPS, s.MaxStreamKbps = maxStreamHeight, maxStreamFPS, maxStreamKbps
+	return s
+}
+
+// configFor returns the settings with the limits that apply to one person.
+func (a *App) configFor(uncapped bool) Settings {
+	if uncapped {
+		return a.config().uncapped()
+	}
+	return a.config()
 }
 
 func (a *App) loadSettings() error {

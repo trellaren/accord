@@ -681,7 +681,7 @@ function Composer({ channel, dropped, onTaken }: { channel: Channel; dropped: Fi
 
   const add = (files: File[]) => {
     const ok = files.filter((f) => {
-      if (f.size > limits.max_upload_bytes) toast(`${f.name} is over the ${bytes(limits.max_upload_bytes)} limit of this server.`, "error");
+      if (limits.max_upload_bytes && f.size > limits.max_upload_bytes) toast(`${f.name} is over your ${bytes(limits.max_upload_bytes)} upload limit.`, "error");
       else if (!f.size) toast(`${f.name} is empty.`, "error");
       else return true;
       return false;
@@ -775,7 +775,7 @@ function Composer({ channel, dropped, onTaken }: { channel: Channel; dropped: Fi
       <div className="composer-row">
         {canAttach && (
           <>
-            <IconButton label={`Attach files, up to ${bytes(limits.max_upload_bytes)} each`} disabled={busy} onClick={() => chooser.current?.click()}>
+            <IconButton label={limits.max_upload_bytes ? `Attach files, up to ${bytes(limits.max_upload_bytes)} each` : "Attach files of any size"} disabled={busy} onClick={() => chooser.current?.click()}>
               <Paperclip size={20} />
             </IconButton>
             <input

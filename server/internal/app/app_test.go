@@ -218,10 +218,10 @@ func (w *world) giveRoles(u *user, roles ...string) {
 	w.alice.must("PATCH", w.guildURL+"/members/"+u.id, obj{"roles": roles}, nil)
 }
 
-func TestDefaultsMatchPaidDiscord(t *testing.T) {
+func TestDefaults(t *testing.T) {
 	s := defaultSettings()
-	if s.MaxUploadBytes < 1<<30 || s.MaxMessageLength < 4000 || s.MaxStreamHeight < 2160 || s.MaxStreamFPS < 60 {
-		t.Errorf("defaults are below Nitro: %+v", s)
+	if s.MaxUploadBytes != 550<<20 || s.MaxMessageLength < 4000 || s.MaxStreamHeight < 2160 || s.MaxStreamFPS < 60 {
+		t.Errorf("unexpected defaults: %+v", s)
 	}
 	if err := s.validate(); err != nil {
 		t.Error(err)
@@ -503,11 +503,38 @@ func TestUploads(t *testing.T) {
 
 func TestUploadLimits(t *testing.T) {
 	w := newWorld(t)
-	w.bob.want(413, "POST", "/api/uploads", obj{"name": "x", "size": 1<<30 + 1})
+	w.bob.want(413, "POST", "/api/uploads", obj{"name": "x", "size": 550<<20 + 1})
 	w.bob.want(400, "POST", "/api/uploads", obj{"name": "x", "size": 0})
 	w.alice.must("PUT", "/api/admin/settings", obj{"user_quota_bytes": 5000}, nil)
 	w.bob.want(200, "POST", "/api/uploads", obj{"name": "x", "size": 4000})
 	w.bob.want(507, "POST", "/api/uploads", obj{"name": "x", "size": 4000})
+}
+
+func TestUncappedAccounts(t *testing.T) {
+	w := newWorld(t)
+	big, long := obj{"name": "x", "size": 550<<20 + 1}, obj{"content": strings.Repeat("a", 4001)}
+	bob := "/api/admin/users/" + w.bob.id
+	w.alice.must("PUT", "/api/admin/settings", obj{"user_quota_bytes": 5000}, nil)
+	w.bob.want(403, "PATCH", bob, obj{"uncapped": true})
+
+	w.alice.must("PATCH", bob, obj{"uncapped": true}, nil)
+	w.bob.want(200, "POST", "/api/uploads", big)
+	w.bob.want(200, "POST", w.textURL+"/messages", long)
+	w.alice.want(413, "POST", "/api/uploads", big) // Being an admin isn't enough.
+
+	// Other changes leave the mark alone.
+	w.alice.must("PATCH", bob, obj{"is_admin": false}, nil)
+	w.bob.want(200, "POST", "/api/uploads", big)
+
+	w.alice.must("PATCH", bob, obj{"uncapped": false}, nil)
+	w.bob.want(413, "POST", "/api/uploads", big)
+	w.bob.want(400, "POST", w.textURL+"/messages", long)
+
+	// Admins may mark themselves, but not change their own rights.
+	alice := "/api/admin/users/" + w.alice.id
+	w.alice.must("PATCH", alice, obj{"uncapped": true}, nil)
+	w.alice.want(200, "POST", "/api/uploads", big)
+	w.alice.want(400, "PATCH", alice, obj{"uncapped": true, "is_admin": false})
 }
 
 func TestActiveContentIsNeverInline(t *testing.T) {

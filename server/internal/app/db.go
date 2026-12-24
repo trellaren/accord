@@ -162,7 +162,9 @@ CREATE TABLE files (
 );
 CREATE INDEX files_message ON files(message_id) WHERE message_id != '';
 CREATE INDEX files_owner ON files(owner_id);
-`}
+`,
+	`ALTER TABLE users ADD COLUMN uncapped INTEGER NOT NULL DEFAULT 0`,
+}
 
 func openDB(path string) (*sql.DB, error) {
 	q := url.Values{}

@@ -50,11 +50,11 @@ func (a *App) createUpload(r *http.Request, me *session) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg := a.config()
+	cfg := a.configFor(me.Uncapped)
 	if in.Size <= 0 {
 		return nil, badRequest("That file is empty.")
 	}
-	if in.Size > cfg.MaxUploadBytes {
+	if cfg.MaxUploadBytes > 0 && in.Size > cfg.MaxUploadBytes {
 		return nil, &httpError{http.StatusRequestEntityTooLarge, "That file is larger than this instance allows."}
 	}
 	if !a.limits.allow("upload:"+me.ID, 60, 2*time.Second) {

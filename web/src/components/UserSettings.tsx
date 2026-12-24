@@ -5,7 +5,7 @@ import { logout } from "../lib/gateway.ts";
 import { eventToKeyString, formatKey, getKeybinds, setKeybindKey, type KeybindAction } from "../lib/keybinds.ts";
 import { setPrefs, usePrefs } from "../lib/prefs.ts";
 import { heightChoices, heightLabel } from "../lib/quality.ts";
-import { attempt, get, set, toast, useStore } from "../lib/store.ts";
+import { attempt, set, toast, useStore } from "../lib/store.ts";
 import type { AdminUser, Settings, Status } from "../lib/types.ts";
 import { Avatar, confirmAction, Field, Form, Modal, STATUS_LABEL, Toggle } from "./common.tsx";
 import { ImageField, Tabs } from "./ServerSettings.tsx";
@@ -256,9 +256,19 @@ function Account() {
 const MB = 1024 * 1024;
 
 function Instance() {
-  const [s, setS] = useState<Settings>(get().settings);
+  // Not from the store: those are my own limits, which differ if I'm uncapped.
+  const [s, setS] = useState<Settings | null>(null);
   const [free, setFree] = useState<number>();
-  useEffect(() => void attempt(async () => setFree((await api<{ free_disk?: number }>("GET", "/admin/overview")).free_disk)), []);
+  useEffect(
+    () =>
+      void attempt(async () => {
+        const o = await api<{ settings: Settings; free_disk?: number }>("GET", "/admin/overview");
+        setS(o.settings);
+        setFree(o.free_disk);
+      }),
+    [],
+  );
+  if (!s) return <p className="muted">Loading…</p>;
   const number = (key: keyof Settings, label: string, hint: string, scale = 1, step = 1) => (
     <Field label={label} hint={hint}>
       <input type="number" required min={0} step={step} value={(s[key] as number) / scale} onChange={(e) => setS({ ...s, [key]: Math.round(+e.target.value * scale) })} />
@@ -271,7 +281,7 @@ function Instance() {
         toast("Instance settings saved.");
       }}
     >
-      <p className="muted">These limits apply equally to everyone here. There are no paid tiers.</p>
+      <p className="muted">These limits apply to everyone, except accounts marked as uncapped under Users.</p>
       <Field label="Instance name">
         <input required maxLength={100} value={s.name} onChange={(e) => setS({ ...s, name: e.target.value })} />
       </Field>
@@ -308,7 +318,7 @@ function Users() {
           <Avatar user={u} size={32} />
           <span className="grow stack">
             <span>
-              {u.display_name} <span className="muted small">{u.username}</span> {u.is_admin && <span className="tag">Admin</span>} {u.disabled && <span className="tag">Disabled</span>}
+              {u.display_name} <span className="muted small">{u.username}</span> {u.is_admin && <span className="tag">Admin</span>} {u.uncapped && <span className="tag">Uncapped</span>} {u.disabled && <span className="tag">Disabled</span>}
             </span>
             <span className="muted small">{bytes(u.storage)} stored</span>
             {resetting === u.id && (
@@ -327,8 +337,12 @@ function Users() {
               </form>
             )}
           </span>
-          {u.id !== me && (
-            <span className="row wrap">
+          <span className="row wrap">
+            <button className="btn small secondary" title="Uncapped accounts can upload files of any size, without a storage limit, and use the highest message and stream limits." onClick={() => patch(u.id, { uncapped: !u.uncapped })}>
+              {u.uncapped ? "Apply limits" : "Remove limits"}
+            </button>
+            {u.id !== me && (
+              <>
               <button className="btn small secondary" onClick={() => setResetting(resetting === u.id ? "" : u.id)}>
                 Reset password
               </button>
@@ -344,8 +358,9 @@ function Users() {
                   Disable
                 </button>
               )}
-            </span>
-          )}
+              </>
+            )}
+          </span>
         </li>
       ))}
     </ul>

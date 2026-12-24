@@ -32,7 +32,7 @@ interface State {
   me: User;
   isAdmin: boolean;
   status: Status;
-  settings: Settings;
+  settings: Settings; // With the limits that apply to me.
   guilds: Record<string, Guild>;
   dms: Record<string, Channel>;
   users: Record<string, User>;

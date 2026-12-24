@@ -99,7 +99,7 @@ export interface ReadState {
 export interface Settings {
   name: string;
   registration: "open" | "invite" | "closed";
-  max_upload_bytes: number;
+  max_upload_bytes: number; // 0 = unlimited.
   user_quota_bytes: number;
   max_message_length: number;
   max_stream_height: number;
@@ -109,6 +109,7 @@ export interface Settings {
 export type Status = "online" | "idle" | "dnd" | "invisible" | "offline";
 export interface AdminUser extends User {
   is_admin: boolean;
+  uncapped: boolean;
   disabled: boolean;
   storage: number;
 }

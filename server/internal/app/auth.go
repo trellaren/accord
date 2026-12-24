@@ -30,9 +30,10 @@ var (
 // session is an authenticated request or gateway connection.
 type session struct {
 	User
-	IsAdmin bool
-	Status  string
-	key     string // Hash of the session token.
+	IsAdmin  bool
+	Uncapped bool // Exempt from the instance's limits.
+	Status   string
+	key      string // Hash of the session token.
 }
 
 func hashToken(t string) string {
@@ -48,10 +49,10 @@ func (a *App) authenticate(r *http.Request) (*session, error) {
 	s := &session{key: hashToken(c.Value)}
 	now := time.Now()
 	var expires int64
-	err = a.db.QueryRowContext(r.Context(), "SELECT "+userCols+`, u.is_admin, u.status, s.expires_at
+	err = a.db.QueryRowContext(r.Context(), "SELECT "+userCols+`, u.is_admin, u.uncapped, u.status, s.expires_at
 		FROM sessions s JOIN users u ON u.id = s.user_id
 		WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = 0`, s.key, now.Unix()).
-		Scan(append(s.User.fields(), &s.IsAdmin, &s.Status, &expires)...)
+		Scan(append(s.User.fields(), &s.IsAdmin, &s.Uncapped, &s.Status, &expires)...)
 	if err == sql.ErrNoRows {
 		return nil, errUnauthorized
 	} else if err != nil {
