@@ -1,0 +1,22 @@
+# Put your settings in a file called .env next to this one, for example:
+#   ACCORD_DOMAIN=chat.example.com
+# See the README for running on a home network or behind a reverse proxy.
+services:
+  accord:
+    build: .
+    image: accord
+    restart: unless-stopped
+    ports:
+      - "80:80" # Let's Encrypt, and a redirect to HTTPS
+      - "443:443"
+      - "7882:7882/udp" # Voice, video and streams
+      - "7882:7882/tcp" # The same, for networks that block UDP
+    environment:
+      ACCORD_DOMAIN: ${ACCORD_DOMAIN:-}
+      ACCORD_TLS: ${ACCORD_TLS:-}
+      ACCORD_PUBLIC_IP: ${ACCORD_PUBLIC_IP:-}
+    volumes:
+      - accord-data:/data
+
+volumes:
+  accord-data:

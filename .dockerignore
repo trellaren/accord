@@ -1,0 +1,8 @@
+.git
+.github
+.env
+data
+server/data
+accord
+web/node_modules
+server/internal/webui/dist/assets
