@@ -1,0 +1,25 @@
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS server
+ARG TARGETOS TARGETARCH
+WORKDIR /src/server
+COPY server/go.mod server/go.sum ./
+RUN go mod download
+COPY server/ ./
+COPY --from=web /src/server/internal/webui/dist ./internal/webui/dist
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/accord ./cmd/accord
+RUN mkdir -p /out/data
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=server /out/accord /accord
+COPY --from=server --chown=nonroot:nonroot /out/data /data
+ENV ACCORD_DATA=/data
+VOLUME /data
+EXPOSE 8080 80 443 7882/udp 7882/tcp
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD ["/accord", "healthcheck"]
+ENTRYPOINT ["/accord"]

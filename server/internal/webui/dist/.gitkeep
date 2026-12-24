@@ -1,0 +1,1 @@
+Copied into server/internal/webui/dist by the build, so that folder always exists for Go to embed.
